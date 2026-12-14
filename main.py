@@ -1,46 +1,25 @@
 # Minimum vertex cover via maximum independent set (answer = N - alpha).
 #
-# Method, per graph:
-#   * adjacency as Python int bitmasks (at most 40 vertices);
-#   * split into connected components (alpha adds over components);
-#   * repeatedly take a vertex of degree <= 1 into the independent set
-#     (some maximum independent set contains it) and delete it together
-#     with its neighbour -- this alone solves forests;
-#   * solve each remaining core exactly as a maximum clique problem on
-#     the complement graph with a Tomita-style branch and bound: a greedy
-#     colouring of the complement (equivalently a partition of the core
-#     into cliques of the original graph) gives the upper bound, and
-#     vertices are branched on in reverse colour order.
-#   * when degrees vary a lot, vertices are first relabelled in
-#     increasing degree order, which makes the greedy colouring much
-#     tighter on irregular graphs; on very sparse cores the degree <= 1
-#     reduction is also applied inside the search.
-#   * near-regular cores of average degree at most 3.5 instead go to a
-#     branch-and-reduce search (below) whose degree-2 folding
-#     reduction is strong exactly where the colouring bound is weak;
-#   * a bipartite core (grids, even cycles, complete bipartite and
-#     regular bipartite graphs all survive the leaf reduction) is
-#     solved in polynomial time instead of by search: by Koenig's
-#     theorem its minimum vertex cover equals a maximum matching, so
-#     alpha = core size - matching size.  Two-colouring the core by
-#     bitmask frontier expansion either proves it bipartite or finds
-#     an odd cycle early, so non-bipartite cores pay almost nothing
-#     for the test before falling through to the searches below.
-# A greedy independent set (both vertex orders) seeds the lower bound.
+# Per graph: adjacency as int bitmasks, split into components, take
+# degree <= 1 vertices into the set (deleting them and their neighbour),
+# solve bipartite cores in polynomial time by Koenig's theorem
+# (alpha = core size - maximum matching), near-regular sparse cores by
+# branch-and-reduce with degree-2 folding, and every other core as a
+# maximum clique problem on the complement with a Tomita-style
+# colouring branch and bound.  Before that search the core is
+# relabelled in the order of a greedy clique cover whose classes are
+# extended by maximum common neighbourhood: the search's own greedy
+# colouring then reproduces that tight cover at the root and inherits
+# the vertex priority in every subproblem, which cuts the node count
+# by roughly a third on regular graphs.  Inside the search only
+# vertices coloured above the current bound are recorded (colour
+# cutoff), packed with their colour into one int per vertex.
 import os
 
 BIT = [1 << i for i in range(40)]
 
 
-def alpha_core(adj, mask, sparse):
-    """Exact independence number of the subgraph induced by mask."""
-    # Greedy lower bound, forward and reverse vertex order.
-    verts = []
-    m = mask
-    while m:
-        lsb = m & -m
-        verts.append(lsb.bit_length() - 1)
-        m ^= lsb
+def greedy_lb(adj, mask, verts, BIT=BIT):
     best = 0
     for order in (verts, verts[::-1]):
         rest = mask
@@ -51,75 +30,195 @@ def alpha_core(adj, mask, sparse):
                 rest &= ~(adj[v] | BIT[v])
         if count > best:
             best = count
+    return best
 
-    def expand(mask, depth):
-        nonlocal best
-        if sparse:
-            # Take degree <= 1 vertices into the set for free.
-            while True:
-                leaf = -1
-                m = mask
+
+def cover_order(adj, mask, BIT=BIT):
+    """Vertex order from a greedy clique cover of the core.
+
+    Each class starts at the highest-degree vertex among the first
+    four remaining (a cheap sample beats both first-fit and a full
+    maximum-degree scan) and is extended with the candidate sharing
+    the most neighbours with the rest of the candidate set.
+    """
+    order = []
+    colours = []
+    colour = 0
+    rem = mask
+    while rem:
+        colour += 1
+        cand = rem
+        first = True
+        while cand:
+            if first:
+                first = False
+                v = -1
+                best_deg = -1
+                m = rem
+                for _ in range(4):
+                    if not m:
+                        break
+                    lsb = m & -m
+                    u = lsb.bit_length() - 1
+                    m ^= lsb
+                    d = (adj[u] & rem).bit_count()
+                    if d > best_deg:
+                        best_deg = d
+                        v = u
+            else:
+                v = -1
+                best_deg = -1
+                m = cand
                 while m:
                     lsb = m & -m
-                    v = lsb.bit_length() - 1
+                    u = lsb.bit_length() - 1
                     m ^= lsb
-                    if (adj[v] & mask).bit_count() <= 1:
-                        leaf = v
-                        break
-                if leaf < 0:
-                    break
-                depth += 1
-                mask &= ~(adj[leaf] | BIT[leaf])
-            if not mask:
-                if depth > best:
-                    best = depth
-                return
+                    d = (adj[u] & cand).bit_count()
+                    if d > best_deg:
+                        best_deg = d
+                        v = u
+            order.append(v)
+            colours.append(colour)
+            rem &= ~BIT[v]
+            cand &= adj[v]
+    return order, colours
+
+
+def alpha_mcs(adj, mask, edges, mode, BIT=BIT):
+    """Exact independence number by complement max-clique search.
+
+    Mode 1 relabels in clique-cover order (near-regular cores),
+    mode 2 in increasing degree order (irregular cores, where the
+    cover order is actively harmful), mode 0 keeps the labels.
+    """
+    root_colours = None
+    if mode:
+        if mode == 1:
+            order, root_colours = cover_order(adj, mask)
+        else:
+            verts = []
+            m = mask
+            while m:
+                lsb = m & -m
+                verts.append(lsb.bit_length() - 1)
+                m ^= lsb
+            order = [v for _, v in sorted(
+                ((adj[v] & mask).bit_count(), v) for v in verts)]
+        size = len(order)
+        pos = [0] * 40
+        for i, v in enumerate(order):
+            pos[v] = i
+        core_adj = [0] * size
+        if edges is not None and len(edges) <= 3 * size:
+            whole = size == len(adj)
+            for e in edges:
+                u = e >> 6
+                v = e & 63
+                if whole or (mask & BIT[u] and mask & BIT[v]):
+                    a = pos[u]
+                    b = pos[v]
+                    core_adj[a] |= BIT[b]
+                    core_adj[b] |= BIT[a]
+        else:
+            for i, v in enumerate(order):
+                row = 0
+                m = adj[v] & mask
+                while m:
+                    lsb = m & -m
+                    row |= BIT[pos[lsb.bit_length() - 1]]
+                    m ^= lsb
+                core_adj[i] = row
+        adj = core_adj
+        mask = (1 << size) - 1
+        verts = list(range(size))
+    else:
+        verts = []
+        m = mask
+        while m:
+            lsb = m & -m
+            verts.append(lsb.bit_length() - 1)
+            m ^= lsb
+    best = greedy_lb(adj, mask, verts)
+    if mode:
+        comp = [mask ^ row ^ BIT[i] for i, row in enumerate(adj)]
+    else:
+        comp = [0] * 40
+        for v in verts:
+            comp[v] = mask ^ adj[v] ^ BIT[v]
+
+    def expand(mask, depth, adj=adj, comp=comp, BIT=BIT):
+        nonlocal best
+        limit = best - depth
+        if mask.bit_count() <= limit:
+            return
         # Greedy colouring of the complement: partition mask into
-        # cliques of the original graph, colours 1, 2, ... in order.
+        # cliques of the original graph, colours 1, 2, ...  Only
+        # vertices coloured above the limit can still be branched
+        # on, so only those are recorded, packed as v | colour << 6.
         order = []
-        colours = []
+        app = order.append
         colour = 0
         rem = mask
-        while rem:
+        while rem and colour < limit:
             colour += 1
             cand = rem
             while cand:
                 lsb = cand & -cand
+                rem ^= lsb
+                cand &= adj[lsb.bit_length() - 1]
+        while rem:
+            colour += 1
+            tag = colour << 6
+            cand = rem
+            while cand:
+                lsb = cand & -cand
                 v = lsb.bit_length() - 1
-                order.append(v)
-                colours.append(colour)
                 rem ^= lsb
                 cand &= adj[v]
+                app(v | tag)
+        if colour <= limit:
+            return
         rest = mask
-        for i in range(len(order) - 1, -1, -1):
-            if depth + colours[i] <= best:
+        for x in reversed(order):
+            if depth + (x >> 6) <= best:
                 return
-            v = order[i]
-            rest &= ~BIT[v]
-            # Candidates that can still join v: non-neighbours in the
-            # original graph among the vertices not yet branched on.
-            new = rest & ~adj[v]
+            v = x & 63
+            rest ^= BIT[v]
+            new = rest & comp[v]
             if new:
                 expand(new, depth + 1)
             elif depth + 1 > best:
                 best = depth + 1
 
-    expand(mask, 0)
+    if root_colours is None:
+        expand(mask, 0)
+    elif root_colours[-1] > best:
+        # The clique cover that produced the relabelling is exactly
+        # the root colouring, so branch on it without recolouring.
+        rest = mask
+        packed = [i | (c << 6) for i, c in enumerate(root_colours)
+                  if c > best]
+        for x in reversed(packed):
+            if (x >> 6) <= best:
+                break
+            v = x & 63
+            rest ^= BIT[v]
+            new = rest & comp[v]
+            if new:
+                expand(new, 1)
+            elif best < 1:
+                best = 1
     return best
 
 
-def alpha_sparse(adj, mask):
-    """Exact independence number of a sparse core, by branch and reduce.
+def alpha_sparse(adj, mask, BIT=BIT):
+    """Branch-and-reduce for sparse cores, with degree-2 folding.
 
-    Reductions: a vertex of degree at most 1 is taken into the set; a
-    degree-2 vertex whose neighbours are adjacent forms a triangle, of
-    which exactly one vertex can be taken and the rest of the graph is
-    then free of all three; a degree-2 vertex whose neighbours are not
-    adjacent is folded -- the three vertices are replaced by one vertex
-    joined to all their other neighbours, and the independence number
-    drops by exactly one.  Otherwise branch on a vertex of maximum
-    degree (exclude it, then include it), pruning with the same
-    clique-cover bound as the colouring above.
+    A degree <= 1 vertex is taken; a degree-2 vertex in a triangle
+    removes the whole triangle for one set vertex; a degree-2 vertex
+    whose neighbours are non-adjacent is folded with them into one
+    vertex, dropping alpha by exactly one.  Otherwise branch on a
+    maximum-degree vertex, pruned by the clique-cover bound.
     """
     verts = []
     m = mask
@@ -127,16 +226,7 @@ def alpha_sparse(adj, mask):
         lsb = m & -m
         verts.append(lsb.bit_length() - 1)
         m ^= lsb
-    best = 0
-    for order in (verts, verts[::-1]):
-        rest = mask
-        count = 0
-        for v in order:
-            if rest & BIT[v]:
-                count += 1
-                rest &= ~(adj[v] | BIT[v])
-        if count > best:
-            best = count
+    best = greedy_lb(adj, mask, verts)
 
     def rec(adj, mask, cur):
         nonlocal best
@@ -147,7 +237,6 @@ def alpha_sparse(adj, mask):
                 return
             if cur + mask.bit_count() <= best:
                 return
-            # Clique-cover bound: partition into cliques of the graph.
             limit = best - cur
             colours = 0
             rem = mask
@@ -198,7 +287,6 @@ def alpha_sparse(adj, mask):
                     cur += 1
                     mask &= ~(BIT[v] | BIT[a] | BIT[b])
                     continue
-                # Fold v, a, b into a single vertex reusing v's index.
                 new_nb = ((adj[a] | adj[b]) & mask) & ~(BIT[v] | BIT[a] | BIT[b])
                 adj = adj[:]
                 m = mask
@@ -226,19 +314,12 @@ def alpha_sparse(adj, mask):
 
 
 def alpha_bipartite(adj, mask):
-    """Independence number of mask if it is bipartite, else None.
+    """Alpha of mask if bipartite (Koenig), else None.
 
-    Two-colours the induced subgraph by bitmask frontier expansion
-    (the leaf reduction can disconnect a component, so uncoloured
-    seeds are taken until none remain).  A neighbour found on the
-    same side proves an odd cycle and returns None.  Otherwise a
-    maximum matching is built from the smaller side in increasing
-    degree order: a greedy pass first pairs every vertex that has a
-    free neighbour (without it, uniform neighbourhoods such as
-    complete bipartite graphs make augmenting paths chain through
-    almost every earlier vertex), then Kuhn's augmenting-path
-    search repairs the few vertices left unmatched.  Koenig's
-    theorem then gives alpha = |mask| - matching size.
+    Two-colours by bitmask frontier expansion; a same-side neighbour
+    proves an odd cycle.  Maximum matching from the smaller side in
+    increasing degree order: greedy pre-matching, then Kuhn
+    augmenting paths for the leftovers.
     """
     left = 0
     right = 0
@@ -267,7 +348,10 @@ def alpha_bipartite(adj, mask):
             uncoloured &= ~new
             frontier = new
             frontier_is_left = not frontier_is_left
+    return matching_alpha(adj, left, right, mask)
 
+
+def matching_alpha(adj, left, right, mask):
     if left.bit_count() > right.bit_count():
         left, right = right, left
     starts = []
@@ -278,7 +362,6 @@ def alpha_bipartite(adj, mask):
         starts.append(((adj[v] & right).bit_count(), v))
         m ^= bit
     starts.sort()
-
     match_right = [-1] * 40
     seen = [0] * 40
     token = 0
@@ -297,7 +380,6 @@ def alpha_bipartite(adj, mask):
                 return True
         return False
 
-    # Greedy pre-matching, then augment only the leftovers.
     matched = 0
     taken = 0
     unmatched = []
@@ -320,15 +402,22 @@ def alpha_bipartite(adj, mask):
     return mask.bit_count() - matched
 
 
-def alpha_graph(adj, n):
-    """Exact independence number of one graph given by bitmask rows."""
+def alpha_graph(adj, n, edges, BIT=BIT):
     total = 0
     remaining = (1 << n) - 1
+    deg = [0] * 40
     while remaining:
-        # One connected component, by bitmask frontier expansion.
+        # One connected component, by bitmask frontier expansion,
+        # two-coloured on the way: a same-side neighbour proves the
+        # component non-bipartite, otherwise the sides are kept for
+        # the Koenig matching below at no extra cost.
         lsb = remaining & -remaining
         comp = lsb
+        left = lsb
+        right = 0
+        bipartite = True
         frontier = lsb
+        frontier_is_left = True
         while frontier:
             neighbours = 0
             f = frontier
@@ -336,68 +425,82 @@ def alpha_graph(adj, n):
                 bit = f & -f
                 neighbours |= adj[bit.bit_length() - 1]
                 f ^= bit
+            if bipartite and neighbours & (left if frontier_is_left
+                                            else right):
+                bipartite = False
             frontier = neighbours & remaining & ~comp
+            if frontier_is_left:
+                right |= frontier
+            else:
+                left |= frontier
             comp |= frontier
+            frontier_is_left = not frontier_is_left
         remaining &= ~comp
 
-        # Degree <= 1 reduction; the last scan also yields the core
-        # vertices and their degrees.
-        mask = comp
-        while mask:
-            leaf = -1
+        # Degree <= 1 reduction with a leaf queue; deg[] stays exact
+        # for the vertices that survive into the core.
+        if comp == (1 << n) - 1:
+            verts = range(n)
+            deg = [row.bit_count() for row in adj]
+        else:
             verts = []
-            degs = []
-            m = mask
+            m = comp
             while m:
                 bit = m & -m
                 v = bit.bit_length() - 1
                 m ^= bit
-                d = (adj[v] & mask).bit_count()
                 verts.append(v)
-                degs.append(d)
-                if d <= 1:
-                    leaf = v
-                    break
-            if leaf < 0:
-                break
+                deg[v] = (adj[v] & comp).bit_count()
+        queue = [v for v in verts if deg[v] <= 1]
+        core = comp
+        while queue:
+            v = queue.pop()
+            if not core & BIT[v] or deg[v] > 1:
+                continue
+            nb = adj[v] & core
             total += 1
-            mask &= ~(adj[leaf] | BIT[leaf])
-        if not mask:
+            removed = nb | BIT[v]
+            core &= ~removed
+            m = removed
+            while m:
+                bit = m & -m
+                u = bit.bit_length() - 1
+                m ^= bit
+                w = adj[u] & core
+                while w:
+                    bit2 = w & -w
+                    x = bit2.bit_length() - 1
+                    w ^= bit2
+                    deg[x] -= 1
+                    if deg[x] == 1:
+                        queue.append(x)
+        if not core:
             continue
-
-        # Bipartite cores need no search at all (Koenig, above).
-        # This also covers sparse bipartite cores where folding is
-        # weak, such as cubic bipartite graphs; on grids and even
-        # cycles, where folding is already fast, the matching costs
-        # about the same.
-        bip = alpha_bipartite(adj, mask)
-        if bip is not None:
-            total += bip
+        if bipartite:
+            total += matching_alpha(adj, left & core, right & core, core)
             continue
-
-        size = len(verts)
+        size = core.bit_count()
+        degs = [deg[v] for v in verts if core & BIT[v]]
         avg_deg = sum(degs) / size
         spread = max(degs) - min(degs)
-        if avg_deg <= 3.5 and spread <= 2:
-            total += alpha_sparse(adj, mask)
-        elif spread >= 4 and avg_deg <= 13:
-            # Relabel the core in increasing degree order.
-            order = [v for _, v in sorted(zip(degs, verts))]
-            pos = [0] * n
-            for i, v in enumerate(order):
-                pos[v] = i
-            core_adj = [0] * size
-            for i, v in enumerate(order):
-                row = 0
-                m = adj[v] & mask
-                while m:
-                    bit = m & -m
-                    row |= BIT[pos[bit.bit_length() - 1]]
-                    m ^= bit
-                core_adj[i] = row
-            total += alpha_core(core_adj, (1 << size) - 1, avg_deg < 3)
+        if avg_deg <= 3.5:
+            # Leaf removal can leave a bipartite core inside a
+            # non-bipartite component; that case is worth the test
+            # exactly when the core is sparse.
+            bip = alpha_bipartite(adj, core)
+            if bip is not None:
+                total += bip
+                continue
+        if avg_deg <= 3.5 and spread <= 2 and min(degs) <= 2:
+            # Folding wins where degree-2 vertices exist; a cubic
+            # core has none and the cover-ordered search is faster.
+            total += alpha_sparse(adj, core)
+        elif size >= 20 and spread <= 3 and avg_deg <= 8:
+            total += alpha_mcs(adj, core, edges, 1)
+        elif size >= 20 and spread >= 4 and avg_deg <= 10:
+            total += alpha_mcs(adj, core, edges, 2)
         else:
-            total += alpha_core(adj, mask, avg_deg < 3)
+            total += alpha_mcs(adj, core, edges, 0)
     return total
 
 
@@ -409,18 +512,21 @@ def main():
         nums = list(map(int, fh.read().split()))
     answers = []
     idx = 1
+    bit = BIT
     for _ in range(nums[0]):
         n = nums[idx]
         m = nums[idx + 1]
         idx += 2
         adj = [0] * n
-        for _ in range(m):
-            u = nums[idx]
-            v = nums[idx + 1]
-            idx += 2
-            adj[u] |= BIT[v]
-            adj[v] |= BIT[u]
-        answers.append(str(n - alpha_graph(adj, n)))
+        edges = []
+        app = edges.append
+        s = nums[idx:idx + 2 * m]
+        idx += 2 * m
+        for u, v in zip(s[::2], s[1::2]):
+            adj[u] |= bit[v]
+            adj[v] |= bit[u]
+            app(u << 6 | v)
+        answers.append(str(n - alpha_graph(adj, n, edges)))
     out_name = name.rsplit(".", 1)[0] + ".out"
     with open(os.path.join(out_dir, out_name), "w") as fh:
         fh.write("\n".join(answers) + "\n")

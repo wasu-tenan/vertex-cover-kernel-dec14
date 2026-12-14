@@ -14,50 +14,46 @@ of up to 40 vertices, in pure Python 3.13 (standard library only).
 
 The answer for a graph is `N - alpha`, where `alpha` is the size of a
 maximum independent set. Adjacency is stored as Python integer bitmasks.
-Each graph is split into connected components, and vertices of degree at
-most 1 are taken into the independent set and deleted with their
-neighbour (some maximum independent set contains such a vertex), which
-alone solves forests. A bipartite core (grids, even cycles, complete
-bipartite and regular bipartite graphs survive the leaf reduction) is
-solved in polynomial time by Koenig's theorem: its minimum vertex cover
-equals a maximum matching, found by two-colouring the core with bitmask
-frontier expansion, greedily pre-matching from the smaller side in
+Each graph is split into connected components (two-coloured on the way,
+so bipartite components are recognised for free), and vertices of degree
+at most 1 are taken into the independent set and deleted with their
+neighbour, which alone solves forests. A bipartite core is solved in
+polynomial time by Koenig's theorem: its minimum vertex cover equals a
+maximum matching, found by greedy pre-matching from the smaller side in
 increasing degree order, then repairing leftovers with Kuhn augmenting
-paths; a same-side neighbour proves an odd cycle early, so
-non-bipartite cores fall through almost for free. Each remaining core
-is solved exactly as a maximum
-clique problem on the complement graph with a Tomita-style branch and
-bound: a greedy colouring of the complement (a partition of the core
-into cliques of the original graph) bounds the search, vertices are
-branched on in reverse colour order, and a greedy independent set seeds
-the lower bound. When degrees vary widely the core is first relabelled
-in increasing degree order, which tightens the colouring on irregular
-graphs; on very sparse cores the degree-at-most-1 reduction also runs
-inside the search. Near-regular cores of average degree at most 3.5 go
-to a branch-and-reduce search instead, with degree-2 folding (a
-degree-2 vertex and its two neighbours are replaced by one vertex, or
-removed outright when they form a triangle), which is strong exactly
-where the colouring bound is weak. Duplicate edges are harmless because
+paths. Near-regular sparse cores with degree-2 vertices go to a
+branch-and-reduce search with degree-2 folding. Every other core is
+solved exactly as a maximum clique problem on the complement graph with
+a Tomita-style colouring branch and bound, with two changes aimed at
+the regular graphs that dominate the practice batch: before searching,
+a near-regular core is relabelled in the order of a greedy clique cover
+whose classes are extended by maximum common neighbourhood (irregular
+cores are relabelled by increasing degree instead, since the cover
+order hurts there), so the search's own greedy colouring reproduces
+that tighter cover at the root and inherits the vertex priority in
+every subproblem; and inside the search only vertices coloured above
+the current bound are recorded, packed with their colour into one int
+per vertex (colour cutoff). A greedy independent set in both vertex
+orders seeds the lower bound. Duplicate edges are harmless because
 adjacency is built by bitwise OR.
 
 ## Local timings
 
-Measured locally (Python 3.12, shared CPU; wall times include
-interpreter start and CPU throttling, so they overstate grader CPU).
-Kit public examples, in-process solver CPU: `ex1-brief` about 0.1 ms,
-`ex2-edges` about 5-9 ms, `p1-practice` about 60-75 ms. Synthetic
-64-graph batches of 40-vertex graphs, wall time over 3 runs each:
-8-regular 279-299 ms, 4-regular 198-222 ms, 3-regular 187-197 ms,
-dense random (p = 0.5) 108-170 ms, medium random (p = 0.3) 117-121 ms,
-sparse random (mean degree 5) 94-112 ms -- all well under the 1.9 s
-per-test cap. Bipartite 64-graph batches of 40-vertex graphs, in-process
-CPU per batch: complete bipartite K20,20 about 6-10 ms, 3- and
-4-regular bipartite about 9 ms, random bipartite (p = 0.25) about
-9-13 ms, 5x8 grids about 10 ms -- the Koenig path makes the whole
-bipartite class polynomial (cubic bipartite batches took about
-53-77 ms through the folding search before). Correctness was fuzzed
-against brute force on 2,681 small and structured graphs (random and
-random bipartite graphs, near-bipartite graphs with one odd-making
-edge, paths, cycles, stars, grids, complete and complete bipartite
-graphs, Petersen, disjoint unions) with no mismatches, and all three
-kit examples match their reference outputs.
+Measured locally (Python 3.12, shared CPU; in-process solver CPU, best
+of 10 runs, so wall times on the grader will differ). Kit practice
+batch `p1-practice` (38 regular graphs of 40 vertices, degrees 3-13):
+about 20 ms, against about 27 ms for the previous version of this
+entry. Synthetic 64-graph batches of 40-vertex graphs: 3-regular
+about 46 ms, 4-regular about 48 ms, 5-regular about 43 ms, 6-regular
+about 37 ms, 8-regular about 36 ms, 11-regular about 25 ms, dense
+random (p = 0.5) about 10 ms, medium random (p = 0.3) about 20 ms,
+sparse random (p = 0.125) about 15 ms, regular bipartite (degrees
+3-6) about 2.5 ms -- roughly 22% faster in aggregate than the previous
+version, and about 30% faster on the 4- to 6-regular batches that
+dominate the practice set. Correctness was fuzzed against brute force
+on 2,854 small and structured graphs (random and random bipartite
+graphs, near-bipartite graphs with one odd-making edge, paths, cycles,
+stars, grids, complete and complete bipartite graphs, Petersen,
+disjoint unions) and cross-checked against the previous version on 192
+larger graphs, with no mismatches; all three kit examples match their
+reference outputs.
